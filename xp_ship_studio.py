@@ -26,7 +26,7 @@ Tools > Generate sample fleet - builds original low-poly Isle of Man Steam Packe
 3. Export to SeaTraffic - combine corrected geometry and texture atlases.
 """
 from pathlib import Path
-import os, sys, math, time, glob, shutil, struct, argparse
+import os, sys, math, time, glob, shutil, struct, argparse, io
 from collections import OrderedDict
 import numpy as np
 from PIL import Image
@@ -55,7 +55,7 @@ def read_obj8(path):
     return (np.array(verts, np.float32), np.array(idx[:n], np.int64).reshape(-1, 3), tex, lit)
 
 def find_texture(folder, name):
-    """Case-insensitive lookup; also tries the same stem with .dds/.png."""
+    """Case-insensitive lookup; also tries the same stem with .dds/.png/.bmp."""
     if not name or not os.path.isdir(folder):
         return None
     stem = os.path.splitext(name)[0].lower()
@@ -67,6 +67,46 @@ def find_texture(folder, name):
     return None
 
 # ------------------------------------------------------------- textures -----
+def load_texture(path, mode='RGBA'):
+    """Decode ordinary Pillow textures and FS70 extended BMP/BCn textures.
+
+    FS2004/FSX extended BMP has a BITMAPINFOHEADER followed by an FS70
+    extension and bottom-up DXT blocks, normally with a mip chain.
+    Wrap only the top level in a temporary DDS header to use Pillow's
+    native BCn decoder, then restore normal top-down image orientation.
+    No modification of the source file, resampling or re-encoding to DXT.
+    """
+    with open(path, 'rb') as f:
+        header = f.read(74)
+        fourcc = header[30:34]
+        if header[:2] == b'BM' and fourcc in (b'DXT1', b'DXT3', b'DXT5'):
+            if (len(header) != 74 or struct.unpack_from('<I', header, 14)[0] != 40
+                    or header[54:58] != b'FS70'):
+                raise ValueError(f'{path}: unsupported compressed BMP header (expected FS70)')
+            offset = struct.unpack_from('<I', header, 10)[0]
+            width, height, planes, bits = struct.unpack_from('<iiHH', header, 18)
+            if (offset != 74 or planes != 1 or bits not in (16, 32)
+                    or not (0 < width <= 16384 and 0 < height <= 16384)
+                    or width * height > 64 * 1024 * 1024):
+                raise ValueError(f'{path}: invalid or unsupported FS70 dimensions/header')
+            block_bytes = 8 if fourcc == b'DXT1' else 16
+            size = ((width + 3) // 4) * ((height + 3) // 4) * block_bytes
+            f.seek(offset)
+            payload = f.read(size)
+            if len(payload) != size:
+                raise ValueError(f'{path}: truncated FS70 {fourcc.decode()} base texture')
+            # FS70 files can report a length excluding the final two mips.
+            # Actual bytes, not the advisory BMP length, determine validity.
+            dds_header = struct.pack('<31I',
+                124, 0x81007, height, width, size, 0, 1, *([0] * 11),
+                32, 4, int.from_bytes(fourcc, 'little'), 0, 0, 0, 0, 0,
+                0x1000, 0, 0, 0, 0)
+            with Image.open(io.BytesIO(b'DDS ' + dds_header + payload)) as im:
+                return im.transpose(Image.Transpose.FLIP_TOP_BOTTOM).convert(mode)
+    # Standard BMP, PNG, DDS and other Pillow-supported formats are unchanged.
+    with Image.open(path) as im:
+        return im.convert(mode)
+
 def build_mips(arr):
     levels = [arr]
     im = Image.fromarray(arr)
@@ -322,8 +362,7 @@ def convert_mdl(src, outdir, tex_dirs=(), tex_files=(), flip_v=False, lod=None, 
         dest=os.path.join(outdir,os.path.splitext(os.path.basename(found))[0]+'_xp12.png')
         if os.path.abspath(found)==os.path.abspath(dest):
             raise ValueError('Choose a separate conversion output folder')
-        with Image.open(found) as im:
-            converted[name]=(dest,im.convert('RGBA'))
+        converted[name]=(dest,load_texture(found))
     for name,(dest,image) in converted.items():
         image.save(dest)
         log('texture: %s -> %s' % (os.path.basename(sources[name]),os.path.basename(dest)))
@@ -357,8 +396,8 @@ class Obj:
         dp = find_texture(folder, self.tex_name)
         lp = find_texture(folder, self.lit_name)
         self.diff_path, self.lit_path = dp, lp
-        self.diff = np.asarray(Image.open(dp).convert('RGB')) if dp else None
-        self.lit = np.asarray(Image.open(lp).convert('RGB')) if lp else None
+        self.diff = np.asarray(load_texture(dp, 'RGB')) if dp else None
+        self.lit = np.asarray(load_texture(lp, 'RGB')) if lp else None
         self.diff_mips = build_mips(self.diff) if self.diff is not None else None
         self.lit_mips = None
         self.k_auto = estimate_k(self.lit, self.diff) if (self.lit is not None and self.diff is not None) else 0.0
@@ -1360,7 +1399,7 @@ def run_gui(paths):
             v_texdir.set(d)
 
     def pick_texfiles():
-        fs = filedialog.askopenfilenames(title='Select texture files (DDS/PNG)', filetypes=[('Textures', '*.dds *.DDS *.png *.PNG'), ('All', '*.*')])
+        fs = filedialog.askopenfilenames(title='Select texture files (DDS/PNG/BMP)', filetypes=[('Textures', '*.dds *.DDS *.png *.PNG *.bmp *.BMP'), ('All', '*.*')])
         if fs:
             extra_tex[:] = list(fs); log('using %d chosen texture file(s)' % len(fs))
 

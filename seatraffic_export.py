@@ -19,7 +19,7 @@ CATEGORIES={'leisure':'Leisure boat','tourist':'Tourist boat','cruise':'Cruise s
  'ped/sml':'Small passenger ferry','ped/med':'Medium passenger ferry',
  'veh/sml':'Small vehicle ferry','veh/med':'Medium vehicle ferry','veh/big':'Large vehicle ferry',
  'cargo':'Cargo / container','tanker':'Tanker','fishing':'Fishing vessel','military':'Military / naval vessel',
- 'tug':'Tug / harbour towage','service':'Service / workboat'}
+ 'tug':'Tug / harbour towage','service':'Service / workboat','sail':'Sailing vessel'}
 def studio_incoming():
     settings=Path(os.environ.get('SEATRAFFIC_STUDIO_SETTINGS',str(Path.home()/'.seatraffic_gui')))/'settings.json'
     try:
@@ -250,10 +250,10 @@ def orient_triangles(vertices, triangles, *, clockwise=True):
 
 def pow2(n):return 1<<(max(1,n)-1).bit_length()
 
-def layout(images):
-    # Smallest power-of-two shelf layout, no resolution reduction.
-    order=sorted(range(len(images)),key=lambda i:images[i].height,reverse=True)
-    sizes=[(im.width+2*PAD,im.height+2*PAD) for im in images]
+def layout_sizes(dimensions):
+    # Smallest power-of-two shelf layout. The padding never shrinks.
+    order=sorted(range(len(dimensions)),key=lambda i:dimensions[i][1],reverse=True)
+    sizes=[(w+2*PAD,h+2*PAD) for w,h in dimensions]
     options=[]
     for W in (256,512,1024,2048,4096):
         if any(w>W for w,h in sizes):continue
@@ -264,9 +264,28 @@ def layout(images):
             slots[i]=(x+PAD,y+PAD);x+=w;row_h=max(row_h,h)
         H=pow2(y+row_h)
         if H<=MAX_ATLAS:options.append((W*H,max(W,H),W,H,slots))
-    if not options:raise ValueError('Texture atlas would exceed 4096×4096; reduce/prepare textures before export')
+    if not options:return None
     _,_,W,H,slots=min(options,key=lambda a:a[:4])
     return W,H,slots
+
+def layout(images):
+    result=layout_sizes([im.size for im in images])
+    if result is None:
+        raise ValueError('Texture atlas would exceed 4096×4096; reduce/prepare textures before export')
+    return result
+
+def fit_atlas(images):
+    """Keep full resolution when possible; otherwise use the largest fitting
+    uniform whole-percent reduction. Plan on integer dimensions first so
+    every source image is resampled at most once, in memory only.
+    """
+    original=[im.size for im in images]
+    for percent in range(100,0,-1):
+        dimensions=[(max(1,w*percent//100),max(1,h*percent//100)) for w,h in original]
+        result=layout_sizes(dimensions)
+        if result is not None:
+            return (*result,dimensions,percent)
+    raise ValueError('Too many texture regions to fit within the 4096×4096 atlas even after reduction')
 
 def padded_paste(atlas,im,x,y, *, repeat=False):
     if repeat:
@@ -311,8 +330,8 @@ def export_vessel(paths,incoming,name,category,bow,waterline=0.0,lit_overrides=N
     if not slug:raise ValueError('Vessel name must contain letters or numbers')
     if not paths or len(set(map(lambda p:Path(p).resolve(),paths)))!=len(paths):raise ValueError('Select unique components of one vessel')
     components=[read_component(p,allow_tiled=True) for p in paths]
-    # One texture region per component; original dimensions preserved.
-    W,H,slots=layout([c[3] for c in components])
+    # One region per component. Preserve full resolution if it fits.
+    W,H,slots,dimensions,percent=fit_atlas([c[3] for c in components])
     day=Image.new('RGBA',(W,H),(0,0,0,0));night=Image.new('RGBA',(W,H),(0,0,0,255))
     has_lit=False;vv=[];tt=[];n=0;winding=[];repeat_report=[]
     for i,(p,v,tris,d,l) in enumerate(components):
@@ -320,6 +339,11 @@ def export_vessel(paths,incoming,name,category,bow,waterline=0.0,lit_overrides=N
         if override is not None:
             l=Image.fromarray(np.asarray(override,dtype=np.uint8)).convert('RGBA')
             if l.size!=d.size:l=l.resize(d.size,Image.Resampling.BILINEAR)
+        target_size=dimensions[i]
+        if d.size!=target_size:
+            d=d.resize(target_size,Image.Resampling.LANCZOS)
+        if l is not None and l.size!=target_size:
+            l=l.resize(target_size,Image.Resampling.LANCZOS)
         x,y=slots[i];w,h=d.size
         repeated=bool(v[:,6:].min() < 0 or v[:,6:].max() > 1)
         origin=uv_origin(p,source_uv)
@@ -364,6 +388,11 @@ def export_vessel(paths,incoming,name,category,bow,waterline=0.0,lit_overrides=N
             stream.write(f'TRIS 0 {len(flat)}\n')
         manifest=dict(schema=1,name=name,category=category,model=name_obj,source_objects=[p.name for p,*_ in components],
                       triangles=len(tris),length_m=length,beam_m=beam,waterline_source_y=float(waterline),source_bow=bow,atlas=[W,H],winding=winding,day_gamma=day_gamma,uv_origin="bottom",source_uv_origins=[uv_origin(c[0],source_uv) for c in components])
+        if percent<100:
+            manifest['atlas_texture_scale_percent']=percent
+            manifest['atlas_texture_sizes']=[
+                dict(component=p.name,original=list(d.size),exported=list(dimensions[i]))
+                for i,(p,_,_,d,_) in enumerate(components)]
         if repeat_report:manifest['repeated_uv_components']=repeat_report
         if thumbnail:
             try:

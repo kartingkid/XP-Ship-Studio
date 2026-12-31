@@ -1,5 +1,7 @@
 # XP Ship Studio
 
+**SeaTraffic v3.6 companion:** Supports Sailing vessel (sail), extended FS70 DXT1/DXT3/DXT5 BMP decoding and automatic fitting of texture atlases within 4096 × 4096 without changing source textures. Use the [independent SeaTraffic Studio](https://github.com/kartingkid/SeaTraffic-Studio) to register and deploy compatible OBJ8 vessels. Convert only models you have permission to use.
+
 Independent FSX MDLX to X-Plane OBJ8 ship model converter and preview tool.
 
 XP Ship Studio converts supported static ship models, previews their geometry and textures, and can export a combined OBJ8 model with its associated resources ready for registration in SeaTraffic Studio. It is the standalone distribution of the converter previously supplied as an optional SeaTraffic v3.5 companion. The underlying converter functionality is unchanged.
