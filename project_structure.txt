@@ -1,0 +1,18 @@
+XP Ship Studio v3.7 — distribution inventory
+
+ai_ship_browser.py
+FSX-Browser-Guide.md
+fsx_image_associations.py
+fsx_thumbnail_catalogue.py
+fsx_vessel_resolver.py
+LICENSE.txt
+project_structure.txt
+README.md
+RELEASE-NOTES-v3.7.md
+requirements.txt
+seatraffic_export.py
+SHA256SUMS
+test_fsx_integration.py
+THIRD-PARTY-NOTICES.txt
+verify_release_v3_7.py
+xp_ship_studio.py

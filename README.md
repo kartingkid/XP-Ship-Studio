@@ -1,5 +1,15 @@
 # XP Ship Studio
 
+<!-- XPSS-v3.7-release -->
+
+**Current release: XP Ship Studio v3.7**
+
+The integrated FSX Browser provides exact model and livery selection, automatic generation of self-contained vessel thumbnails, and direct selection into the converter.
+
+- [FSX Browser guide](FSX-Browser-Guide.md)
+- [v3.7 release notes](RELEASE-NOTES-v3.7.md)
+
+
 **SeaTraffic v3.6 companion:** Supports Sailing vessel (sail), extended FS70 DXT1/DXT3/DXT5 BMP decoding and automatic fitting of texture atlases within 4096 × 4096 without changing source textures. Use the [independent SeaTraffic Studio](https://github.com/kartingkid/SeaTraffic-Studio) to register and deploy compatible OBJ8 vessels. Convert only models you have permission to use.
 
 Independent FSX MDLX to X-Plane OBJ8 ship model converter and preview tool.

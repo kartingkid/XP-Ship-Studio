@@ -32,6 +32,8 @@ import numpy as np
 from PIL import Image
 from seatraffic_export import orient_triangles, validate_day_gamma, uv_origin, top_v, read_component, winding_dots
 
+APP_VERSION = "3.7"
+
 # ----------------------------------------------------------------- OBJ8 -----
 def read_obj8(path):
     verts, idx, tex, lit = [], [], None, None
@@ -322,7 +324,11 @@ def select_lod(details,lod=None):
         raise ValueError('LOD %d contains only empty or placeholder geometry; choose Auto or a usable LOD.' % lod)
     return lod
 
-def convert_mdl(src, outdir, tex_dirs=(), tex_files=(), flip_v=False, lod=None, log=print):
+def convert_mdl(src, outdir, tex_dirs=(), tex_files=(), flip_v=False, lod=None, log=print, *, strict_textures=False, provenance=None):
+    model_stamp=None
+    if provenance is not None:
+        from fsx_image_associations import file_stamp
+        model_stamp=file_stamp(src)
     textures, mats, indices, vbs, lods = parse_mdl(src)
     details=lod_details(lods,indices,vbs)
     lod=select_lod(details,lod)
@@ -337,7 +343,9 @@ def convert_mdl(src, outdir, tex_dirs=(), tex_files=(), flip_v=False, lod=None, 
     built = {k: build_object(g['parts'], indices, vbs) for k, g in groups.items()}
     log('OBJ8 winding: correct each supported triangle to clockwise against its normals')
     os.makedirs(outdir, exist_ok=True)
-    search = list(dict.fromkeys(list(tex_dirs) + default_tex_dirs(src)))
+    # Browser-selected liveries must never borrow missing textures from a
+    # different numbered/default livery. Manual and CLI conversion unchanged.
+    search = list(dict.fromkeys(list(tex_dirs) + ([] if strict_textures else default_tex_dirs(src))))
 
     sources={}
     def source_texture(name):
@@ -356,6 +364,17 @@ def convert_mdl(src, outdir, tex_dirs=(), tex_files=(), flip_v=False, lod=None, 
         if not 0<=dif<len(textures):raise ValueError('Unsupported diffuse material index: '+str(dif))
         source_texture(textures[dif])
         if g['lit'] is not None:source_texture(textures[g['lit']])
+    if provenance is not None:
+        from fsx_thumbnail_catalogue import replayable_vessel, identity
+        provenance.clear()
+        try:
+            exact = replayable_vessel(src, sources, find_texture)
+            source_identity=identity(exact)
+            if source_identity["model_stamp"]!=model_stamp:
+                raise ValueError("Source model changed during conversion")
+            provenance.update(vessel=exact, identity=source_identity, flip=bool(flip_v), lod=lod)
+        except (OSError, ValueError) as exc:
+            provenance["reason"] = str(exc)
     # Decode all requested textures before writing any OBJ8 files.
     converted={}
     for name,found in sources.items():
@@ -598,7 +617,7 @@ def render(scene, cam, W, H, mode='day', water=0.0, glow=1.0, cull=True, dens=1.
     pos, f, r, u = [a.astype(np.float32) for a in (pos, f, r, u)]
     focal = (H * 0.5) / math.tan(math.radians(cam.fov) * 0.5)
     img = _background(W, H, pos, f, r, u, focal, night, water)
-    stats = dict(tris=0, samples=0, ms=0)
+    stats = dict(tris=0, samples=0, ms=0, visible_pixels=0)
     if len(scene.P) == 0:
         return (np.clip(img, 0, 1) * 255).astype(np.uint8), stats
     P, T = scene.P, scene.T
@@ -659,6 +678,7 @@ def render(scene, cam, W, H, mode='day', water=0.0, glow=1.0, cull=True, dens=1.
     buf = np.full(W * H, -1, np.int64)
     buf[pix[order]] = order
     hp = np.nonzero(buf >= 0)[0]
+    stats['visible_pixels'] = len(hp)
     s = buf[hp]
     k = rep[sel[s]]; tri = ids[k]
     bu, bv = uu[sel[s]], vv[sel[s]]; bw = 1 - bu - bv
@@ -693,6 +713,54 @@ def render(scene, cam, W, H, mode='day', water=0.0, glow=1.0, cull=True, dens=1.
     flat = img.reshape(-1, 3); flat[hp] = col
     stats['ms'] = int((time.time() - t0_) * 1000)
     return (np.clip(flat.reshape(H, W, 3), 0, 1) * 255).astype(np.uint8), stats
+
+def catalogue_thumbnail(paths, provenance):
+    """Render the freshly converted components, never a stale GUI canvas."""
+    from fsx_thumbnail_catalogue import ThumbnailStore
+    if "vessel" not in provenance:
+        raise ValueError(provenance.get("reason", "No reproducible FSX source"))
+    scene=Scene()
+    for path in paths:
+        obj=scene.add(path)
+        if not len(obj.tris) or (obj.tex_name and not obj.diff_path) or (obj.lit_name and not obj.lit_path):
+            raise ValueError("Incomplete converted geometry or textures")
+    cam=Camera(); cam.yaw=135.0; cam.pitch=25.0
+    cam.target,size=scene.bounds()
+    cam.target=np.asarray(cam.target,dtype=np.float64)
+    if not len(scene.P) or not np.isfinite(size) or size<=0:
+        raise ValueError("No usable vessel geometry")
+    cam.dist=max(15.0,size*1.25)
+    W,H=480,300
+    focal=(H*.5)/math.tan(math.radians(cam.fov)*.5)
+    for _ in range(20):
+        pos,f,r,u=cam.basis()
+        rel=scene.P-pos; depth=rel@f
+        if depth.min()>.5:
+            if (np.abs(rel@r/depth*focal).max()<=W*.42 and
+                np.abs(rel@u/depth*focal).max()<=H*.42):break
+        cam.dist*=1.12
+    arr,stats=render(scene,cam,W,H,mode='day',water=0.0,glow=1.0,cull=True,budget=2_000_000)
+    if not stats['visible_pixels']:
+        arr,stats=render(scene,cam,W,H,mode='day',water=min(0.0,float(scene.P[:,1].min())-0.01),
+                         glow=1.0,cull=False,budget=2_000_000)
+    if not stats['visible_pixels']:
+        raise ValueError("No visible vessel geometry for thumbnail")
+    return ThumbnailStore().save(provenance["vessel"],Image.fromarray(arr),
+        provenance["identity"],provenance["flip"],provenance["lod"])
+
+
+def generate_catalogue_thumbnail(vessel):
+    """Explicit batch generation uses disposable conversion files only."""
+    import tempfile
+    provenance={}
+    with tempfile.TemporaryDirectory(prefix="xp-ship-thumbnail-") as output:
+        paths=convert_mdl(str(vessel.model),output,[str(vessel.texture)],
+            log=lambda *_:None,strict_textures=True,provenance=provenance)
+        if provenance.get("vessel") is None or provenance["vessel"].key!=vessel.key:
+            raise ValueError("Conversion did not use the requested exact livery")
+        provenance["vessel"]=vessel
+        return catalogue_thumbnail(paths,provenance)
+
 
 def save_vessel_thumbnail(model, *, overwrite=False):
     """Generate an optional, named still from the exact saved final export.
@@ -1120,7 +1188,7 @@ def run_gui(paths):
 
     scene, cam = Scene(), Camera()
     final_cam = Camera()
-    root = tk.Tk(); root.title('X-Plane ship studio: FSX MDL -> OBJ8')
+    root = tk.Tk(); root.title(f'X-Plane Ship Studio v{APP_VERSION}: FSX MDL -> OBJ8')
     root.geometry('1340x820')
     state = dict(job=None, drag=None, img=None, photo=None, insp=None, final_scene=None, final_path=None)
     v_mode = tk.StringVar(value='day'); v_lm = tk.StringVar(value='orig')
@@ -1382,16 +1450,88 @@ def run_gui(paths):
         except Exception as e:
             log('! %s' % e)
 
-    def pick_mdl():
-        p=filedialog.askopenfilename(title='Select FSX .mdl file',filetypes=[('FSX model','*.mdl *.MDL'),('All files','*.*')])
+    browser_queue = []
+    active_browser_vessel = None
+    queue_status = tk.StringVar(value='No browser selection')
+    queue_choice = tk.StringVar()
+    changing_inputs = False
+
+    def activate_source(p, texture, out, vessel=None):
+        nonlocal active_browser_vessel, changing_inputs
+        changing_inputs = True
+        try:
+            reset_vessel()
+            logbox.delete('1.0','end')
+            v_mdl.set(str(p))
+            v_texdir.set(str(texture))
+            v_out.set(str(out))
+            v_flip.set(False);extra_tex.clear()
+            active_browser_vessel = vessel
+            describe(str(p))
+            if vessel is not None:
+                e_name.set(vessel.name)
+                log('Browser livery: '+vessel.label)
+                from fsx_thumbnail_catalogue import ThumbnailStore
+                recipe=ThumbnailStore().recipe(vessel)
+                if recipe:
+                    v_flip.set(recipe[0])
+                    label=next((x for x in lod_combo['values'] if x.startswith(f'#{recipe[1]} ')),None)
+                    if label: v_lod.set(label)
+        finally:
+            changing_inputs = False
+
+    def clear_queue():
+        nonlocal active_browser_vessel
+        browser_queue.clear()
+        active_browser_vessel = None
+        queue_combo['values'] = ()
+        queue_choice.set('')
+        queue_status.set('No browser selection')
+
+    def manual_mdl():
+        p=filedialog.askopenfilename(parent=root,title='Select FSX .mdl file',filetypes=[('FSX model','*.mdl *.MDL'),('All files','*.*')])
         if not p:return
-        reset_vessel()
-        logbox.delete('1.0','end')
-        v_mdl.set(p)
         candidates=default_tex_dirs(p)
-        v_texdir.set(candidates[0] if candidates else os.path.dirname(p))
-        v_out.set(os.path.join(os.path.dirname(p),'xplane_'+os.path.splitext(os.path.basename(p))[0].lower()))
-        v_flip.set(False);extra_tex.clear();describe(p)
+        clear_queue()
+        activate_source(p, candidates[0] if candidates else os.path.dirname(p),
+                        os.path.join(os.path.dirname(p),'xplane_'+os.path.splitext(os.path.basename(p))[0].lower()))
+
+    def select_queued(_=None):
+        index=queue_combo.current()
+        if not 0 <= index < len(browser_queue):
+            return
+        vessel=browser_queue[index]
+        # Each livery has an independent working directory even when
+        # several share the same MDL and texture filenames.
+        out=vessel.family/'xplane_fleet'/vessel.output_name
+        activate_source(vessel.model, vessel.texture, out, vessel)
+        queue_status.set(f'{index+1} of {len(browser_queue)} selected liveries — convert individually')
+
+    def pick_mdl():
+        try:
+            from ai_ship_browser import choose_vessels
+            selected=choose_vessels(root, generate_catalogue_thumbnail)
+        except Exception as exc:
+            messagebox.showerror('FSX browser',str(exc),parent=root)
+            return
+        if selected == 'manual':
+            manual_mdl()
+        elif selected:
+            browser_queue[:] = selected
+            queue_combo['values'] = [f'{i+1}. {v.label}' for i,v in enumerate(browser_queue)]
+            queue_combo.current(0)
+            select_queued()
+
+    def source_path_edited(*_):
+        # Explicit edits leave the selected queue intact but mark the active
+        # fields as manual. Never silently use stale browser associations.
+        nonlocal active_browser_vessel
+        if changing_inputs or active_browser_vessel is None:
+            return
+        if (v_mdl.get(),v_texdir.get()) != active_browser_vessel.key:
+            active_browser_vessel=None
+            queue_choice.set('')
+            queue_status.set('Paths edited manually — reselect a queued livery to restore')
 
     def pick_texdir():
         d = filedialog.askdirectory(title='Folder containing the ship textures')
@@ -1418,18 +1558,72 @@ def run_gui(paths):
             lod=None if v_lod.get()==auto_lod else int(v_lod.get().split()[0].strip('#'))
         except ValueError:
             messagebox.showwarning('LOD selection','Choose Auto or a usable LOD.');return
+        # Browser-selected assets use strict per-livery texture lookup.
+        # Explicit user paths retain the legacy manual conversion behaviour.
+        vessel=active_browser_vessel
+        if vessel is not None and not Path(v_texdir.get()).is_dir():
+            messagebox.showerror('Texture folder','The selected texture directory no longer exists.',parent=root);return
+        if vessel is not None:
+            output=Path(out).expanduser().resolve()
+            # Do not write to original FSX model/texture trees or another
+            # queued member's default conversion folder.
+            protected=(vessel.model.parent, vessel.texture)
+            if any(output==p or (p!=vessel.family and output.is_relative_to(p)) for p in protected):
+                messagebox.showerror('Output folder','Choose a separate conversion folder, outside the FSX model and texture folders.',parent=root);return
+            other_outputs=[(v.family/'xplane_fleet'/v.output_name).resolve()
+                           for v in browser_queue if v.key!=vessel.key]
+            if any(output.is_relative_to(p) or p.is_relative_to(output) for p in other_outputs):
+                messagebox.showerror('Output folder','Choose a separate output folder for this livery.',parent=root);return
+            # Custom output must be empty or the known dedicated default.
+            default_path=vessel.family/'xplane_fleet'/vessel.output_name
+            default=default_path.resolve()
+            if default_path.is_symlink() or default_path.parent.is_symlink():
+                messagebox.showerror('Output folder','The default conversion folder is a symlink. Choose a safe, separate folder.',parent=root);return
+            if output==default and output.exists() and output.is_dir() and any(output.iterdir()):
+                if not messagebox.askyesno('Existing conversion','Reconvert this livery into its existing dedicated output folder? Existing converted files may be replaced.',parent=root):return
+            if output!=default and output.exists() and (not output.is_dir() or any(output.iterdir())):
+                messagebox.showerror('Output folder','Choose an empty custom output folder for this livery.',parent=root);return
         reset_vessel()
         log('--- converting ---')
+        provenance={} if v_catalogue_thumb.get() else None
         try:
-            paths = convert_mdl(mdl, out, [v_texdir.get()] if v_texdir.get() else [], extra_tex, v_flip.get(), lod, log)
+            paths = convert_mdl(mdl, out, [v_texdir.get()] if v_texdir.get() else [], extra_tex, v_flip.get(), lod, log,
+                                strict_textures=vessel is not None, provenance=provenance)
         except Exception as e:
             log('! FAILED: %s' % e); messagebox.showerror('Conversion failed', str(e)); return
         if load(paths):
+            if vessel is not None:
+                e_name.set(vessel.name)
             nb.select(tab_prev);log('done -> %s' % out)
+            if provenance is not None:
+                try:
+                    if vessel is not None and (provenance.get("vessel") is None or provenance["vessel"].key!=vessel.key):
+                        raise ValueError("Textures did not reproduce the selected browser livery")
+                    if vessel is not None: provenance["vessel"]=vessel
+                    thumbnail=catalogue_thumbnail(paths,provenance)
+                    log('Catalogue thumbnail saved: %s' % thumbnail)
+                    if vessel is None:
+                        try:
+                            from fsx_thumbnail_catalogue import register_scan_family
+                            if register_scan_family(provenance["vessel"].family):
+                                log('Vessel folder added to browser scan folders.')
+                        except (OSError, ValueError) as exc:
+                            log('Thumbnail saved; add its vessel folder to Browse manually: %s' % exc)
+                except Exception as exc:
+                    log('Catalogue thumbnail not saved: %s' % exc)
+                    messagebox.showinfo('Conversion completed', 'The model converted successfully, but a catalogue thumbnail was not saved:\n'+str(exc),parent=root)
         else:log('! Converted files saved, but preview could not be loaded.')
 
     ttk.Label(tab_conv, text='FSX ship -> X-Plane 12 OBJ8', font=('TkDefaultFont', 10, 'bold')).pack(anchor='w')
     row(tab_conv, 'FSX model (.mdl)', v_mdl, pick_mdl)
+    ttk.Button(tab_conv,text='Browse manually...',command=manual_mdl).pack(anchor='w',pady=2)
+    ttk.Label(tab_conv,text='Browser selection (one active vessel)').pack(anchor='w',pady=(4,0))
+    queue_combo=ttk.Combobox(tab_conv,textvariable=queue_choice,state='readonly',width=35)
+    queue_combo.pack(fill='x')
+    queue_combo.bind('<<ComboboxSelected>>',select_queued)
+    ttk.Label(tab_conv,textvariable=queue_status,wraplength=390).pack(anchor='w')
+    v_mdl.trace_add('write',source_path_edited)
+    v_texdir.trace_add('write',source_path_edited)
     row(tab_conv, 'Texture folder', v_texdir, pick_texdir)
     ttk.Button(tab_conv, text='...or pick individual texture files', command=pick_texfiles).pack(anchor='w', pady=2)
     row(tab_conv, 'Output folder', v_out, pick_out)
@@ -1439,6 +1633,8 @@ def run_gui(paths):
     ttk.Label(lf2, text='LOD to convert:').pack(side='left')
     lod_combo=ttk.Combobox(lf2,textvariable=v_lod,state='readonly',values=(auto_lod,),width=32)
     lod_combo.pack(side='left',padx=4)
+    v_catalogue_thumb=tk.BooleanVar(value=True)
+    ttk.Checkbutton(tab_conv,text='Save thumbnail in FSX vessel folder',variable=v_catalogue_thumb).pack(anchor='w')
     ttk.Button(tab_conv, text='Convert  >', command=do_convert).pack(fill='x', pady=4)
     def open_source_files():
         selected=filedialog.askopenfilenames(filetypes=[('OBJ8','*.obj')],parent=root)
@@ -1841,6 +2037,7 @@ def run_gui(paths):
 # ------------------------------------------------------------------- main ---
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--version', action='version', version=f'XP Ship Studio {APP_VERSION}')
     ap.add_argument('paths', nargs='*')
     ap.add_argument('--mdl'); ap.add_argument('--out'); ap.add_argument('--textures'); ap.add_argument('--flip-v', action='store_true')
     ap.add_argument('--lod', type=int, default=None, help='Explicit LOD index (default: automatic highest usable detail)')
